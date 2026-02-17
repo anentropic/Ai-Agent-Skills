@@ -581,17 +581,20 @@ function updateFromGitHub(meta, skillName, agent, destPath, dryRun) {
     const repoUrl = `https://github.com/${repo}.git`;
     execFileSync('git', ['clone', '--depth', '1', repoUrl, tempDir], { stdio: 'pipe' });
 
+    // Determine base directory from repoPath metadata
+    const baseDir = meta.repoPath ? path.join(tempDir, meta.repoPath) : tempDir;
+
     // Determine source path in cloned repo
     let sourcePath;
     if (meta.isRootSkill) {
-      sourcePath = tempDir;
+      sourcePath = baseDir;
     } else if (meta.skillPath) {
       // Check if skills/ subdirectory exists
-      const skillsSubdir = path.join(tempDir, 'skills', meta.skillPath);
-      const directPath = path.join(tempDir, meta.skillPath);
+      const skillsSubdir = path.join(baseDir, 'skills', meta.skillPath);
+      const directPath = path.join(baseDir, meta.skillPath);
       sourcePath = fs.existsSync(skillsSubdir) ? skillsSubdir : directPath;
     } else {
-      sourcePath = tempDir;
+      sourcePath = baseDir;
     }
 
     if (!fs.existsSync(sourcePath) || !fs.existsSync(path.join(sourcePath, 'SKILL.md'))) {
@@ -654,15 +657,18 @@ function updateFromGitUrl(meta, skillName, agent, destPath, dryRun) {
     cloneArgs.push(url, tempDir);
     execFileSync('git', cloneArgs, { stdio: 'pipe' });
 
+    // Determine base directory from repoPath metadata
+    const baseDir = meta.repoPath ? path.join(tempDir, meta.repoPath) : tempDir;
+
     let sourcePath;
     if (meta.isRootSkill) {
-      sourcePath = tempDir;
+      sourcePath = baseDir;
     } else if (meta.skillPath) {
-      const skillsSubdir = path.join(tempDir, 'skills', meta.skillPath);
-      const directPath = path.join(tempDir, meta.skillPath);
+      const skillsSubdir = path.join(baseDir, 'skills', meta.skillPath);
+      const directPath = path.join(baseDir, meta.skillPath);
       sourcePath = fs.existsSync(skillsSubdir) ? skillsSubdir : directPath;
     } else {
-      sourcePath = tempDir;
+      sourcePath = baseDir;
     }
 
     if (!fs.existsSync(sourcePath) || !fs.existsSync(path.join(sourcePath, 'SKILL.md'))) {
@@ -1086,25 +1092,47 @@ function isGitUrl(source) {
   // Avoid treating local filesystem paths as git URLs
   if (isLocalPath(source)) return false;
 
-  // SSH-style: git@host:path (with optional .git suffix and #ref)
-  const sshLike = /^git@[a-zA-Z0-9._-]+:[a-zA-Z0-9._\/-]+(?:\.git)?(?:#[a-zA-Z0-9._\/-]+)?$/;
+  // SSH-style: git@host:path (with optional .git suffix and #fragment)
+  const sshLike = /^git@[a-zA-Z0-9._-]+:[a-zA-Z0-9._\/-]+(?:\.git)?(?:#[a-zA-Z0-9._\/-=&]+)?$/;
   // Protocol URLs: https://, git://, ssh://, file:// (allows @ for user in ssh://git@host)
-  const protocolLike = /^(https?|git|ssh|file):\/\/[a-zA-Z0-9._@:\/-]+(?:#[a-zA-Z0-9._\/-]+)?$/;
+  const protocolLike = /^(https?|git|ssh|file):\/\/[a-zA-Z0-9._@:\/-]+(?:#[a-zA-Z0-9._\/-=&]+)?$/;
 
   return sshLike.test(source) || protocolLike.test(source);
 }
 
 function parseGitUrl(source) {
-  if (!source || typeof source !== 'string') return { url: null, ref: null };
-  // Split on first # only (ref might contain special chars)
+  if (!source || typeof source !== 'string') return { url: null, ref: null, path: null };
+  // Split on first # only
   const hashIndex = source.indexOf('#');
   if (hashIndex === -1) {
-    return { url: source, ref: null };
+    return { url: source, ref: null, path: null };
   }
-  return {
-    url: source.slice(0, hashIndex),
-    ref: source.slice(hashIndex + 1) || null
-  };
+  const url = source.slice(0, hashIndex);
+  const fragment = source.slice(hashIndex + 1);
+  if (!fragment) return { url, ref: null, path: null };
+
+  // Check for key=value params (e.g. path=.github or main&path=.github)
+  if (fragment.includes('=')) {
+    const parts = fragment.split('&');
+    let ref = null;
+    let pathValue = null;
+    for (const part of parts) {
+      const eqIndex = part.indexOf('=');
+      if (eqIndex === -1) {
+        // bare value = ref
+        ref = part || null;
+      } else {
+        const key = part.slice(0, eqIndex);
+        const val = part.slice(eqIndex + 1);
+        if (key === 'path') pathValue = val || null;
+        // ignore unknown keys
+      }
+    }
+    return { url, ref, path: pathValue };
+  }
+
+  // Plain ref (existing behavior)
+  return { url, ref: fragment || null, path: null };
 }
 
 function getRepoNameFromUrl(url) {
@@ -1210,8 +1238,25 @@ function validateGitHubName(name, type = 'name') {
 async function installFromGitHub(source, agent = 'claude', dryRun = false) {
   const { execFileSync } = require('child_process');
 
+  // Extract #fragment (path=, ref) before parsing owner/repo
+  let repoPath = null;
+  let cleanSource = source;
+  const hashIndex = source.indexOf('#');
+  if (hashIndex !== -1) {
+    const fragment = source.slice(hashIndex + 1);
+    cleanSource = source.slice(0, hashIndex);
+    if (fragment.includes('=')) {
+      for (const part of fragment.split('&')) {
+        const eqIdx = part.indexOf('=');
+        if (eqIdx !== -1 && part.slice(0, eqIdx) === 'path') {
+          repoPath = part.slice(eqIdx + 1) || null;
+        }
+      }
+    }
+  }
+
   // Parse owner/repo format
-  const parts = source.split('/');
+  const parts = cleanSource.split('/');
   if (parts.length < 2) {
     error('Invalid GitHub source. Use format: owner/repo or owner/repo/skill-name');
     return false;
@@ -1239,6 +1284,7 @@ async function installFromGitHub(source, agent = 'claude', dryRun = false) {
   if (dryRun) {
     log(`\n${colors.bold}Dry Run${colors.reset} (no changes made)\n`);
     info(`Would clone: ${repoUrl}`);
+    if (repoPath) info(`Would search path: ${repoPath}`);
     info(`Would install ${skillName ? `skill: ${skillName}` : 'all skills from repo'}`);
     info(`Agent: ${agent}`);
     return true;
@@ -1249,13 +1295,22 @@ async function installFromGitHub(source, agent = 'claude', dryRun = false) {
     // Use execFileSync with args array to prevent shell injection
     execFileSync('git', ['clone', '--depth', '1', repoUrl, tempDir], { stdio: 'pipe' });
 
-    // Find skills in the cloned repo
-    const skillsDir = fs.existsSync(path.join(tempDir, 'skills'))
-      ? path.join(tempDir, 'skills')
-      : tempDir;
+    // Determine base directory: explicit #path= overrides auto-detection
+    const baseDir = repoPath ? path.join(tempDir, repoPath) : tempDir;
 
-    // Check if repo root IS a skill (has SKILL.md at root)
-    const isRootSkill = fs.existsSync(path.join(tempDir, 'SKILL.md'));
+    if (repoPath && !fs.existsSync(baseDir)) {
+      error(`Path "${repoPath}" not found in ${owner}/${repo}`);
+      fs.rmSync(tempDir, { recursive: true });
+      return false;
+    }
+
+    // Find skills in the cloned repo
+    const skillsDir = !repoPath && fs.existsSync(path.join(baseDir, 'skills'))
+      ? path.join(baseDir, 'skills')
+      : baseDir;
+
+    // Check if base dir IS a skill (has SKILL.md)
+    const isRootSkill = fs.existsSync(path.join(baseDir, 'SKILL.md'));
 
     if (skillName) {
       // Install specific skill
@@ -1279,13 +1334,14 @@ async function installFromGitHub(source, agent = 'claude', dryRun = false) {
       writeSkillMeta(destPath, {
         source: 'github',
         repo: `${owner}/${repo}`,
+        ...(repoPath ? { repoPath } : {}),
         skillPath: skillName
       });
 
       success(`\nInstalled: ${skillName} from ${owner}/${repo}`);
       info(`Location: ${destPath}`);
     } else if (isRootSkill) {
-      // Repo itself is a single skill
+      // Base dir is a single skill
       // Sanitize repo name to valid skill name (lowercase, alphanumeric + hyphens)
       const skillName = repo.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
 
@@ -1304,12 +1360,13 @@ async function installFromGitHub(source, agent = 'claude', dryRun = false) {
         fs.mkdirSync(destDir, { recursive: true });
       }
 
-      copyDir(tempDir, destPath);
+      copyDir(baseDir, destPath);
 
       // Write metadata for update tracking
       writeSkillMeta(destPath, {
         source: 'github',
         repo: `${owner}/${repo}`,
+        ...(repoPath ? { repoPath } : {}),
         isRootSkill: true
       });
 
@@ -1337,6 +1394,7 @@ async function installFromGitHub(source, agent = 'claude', dryRun = false) {
             writeSkillMeta(destPath, {
               source: 'github',
               repo: `${owner}/${repo}`,
+              ...(repoPath ? { repoPath } : {}),
               skillPath: entry.name
             });
 
@@ -1365,7 +1423,7 @@ async function installFromGitHub(source, agent = 'claude', dryRun = false) {
 
 async function installFromGitUrl(source, agent = 'claude', dryRun = false) {
   const { execFileSync } = require('child_process');
-  const { url, ref } = parseGitUrl(source);
+  const { url, ref, path: repoPath } = parseGitUrl(source);
 
   // Validate URL format and safety
   try {
@@ -1390,6 +1448,7 @@ async function installFromGitUrl(source, agent = 'claude', dryRun = false) {
   if (dryRun) {
     log(`\n${colors.bold}Dry Run${colors.reset} (no changes made)\n`);
     info(`Would clone: ${url}${ref ? `#${ref}` : ''}`);
+    if (repoPath) info(`Would search path: ${repoPath}`);
     info('Would install skills discovered in repository');
     info(`Agent: ${agent}`);
     return true;
@@ -1404,11 +1463,20 @@ async function installFromGitUrl(source, agent = 'claude', dryRun = false) {
     cloneArgs.push(url, tempDir);
     execFileSync('git', cloneArgs, { stdio: 'pipe' });
 
-    const skillsDir = fs.existsSync(path.join(tempDir, 'skills'))
-      ? path.join(tempDir, 'skills')
-      : tempDir;
+    // Determine base directory: explicit #path= overrides auto-detection
+    const baseDir = repoPath ? path.join(tempDir, repoPath) : tempDir;
 
-    const isRootSkill = fs.existsSync(path.join(tempDir, 'SKILL.md'));
+    if (repoPath && !fs.existsSync(baseDir)) {
+      error(`Path "${repoPath}" not found in repository`);
+      fs.rmSync(tempDir, { recursive: true });
+      return false;
+    }
+
+    const skillsDir = !repoPath && fs.existsSync(path.join(baseDir, 'skills'))
+      ? path.join(baseDir, 'skills')
+      : baseDir;
+
+    const isRootSkill = fs.existsSync(path.join(baseDir, 'SKILL.md'));
 
     if (isRootSkill) {
       const skillName = repoName.toLowerCase()
@@ -1431,17 +1499,19 @@ async function installFromGitUrl(source, agent = 'claude', dryRun = false) {
         fs.mkdirSync(destDir, { recursive: true });
       }
 
-      copyDir(tempDir, destPath);
+      copyDir(baseDir, destPath);
 
       // Sanitize URL before storing in metadata
       const sanitizedUrl = sanitizeGitUrl(url);
 
-      writeSkillMeta(destPath, {
+      const metaBase = {
         source: 'git',
         url: sanitizedUrl,
         ref: ref || null,
+        ...(repoPath ? { repoPath } : {}),
         isRootSkill: true
-      });
+      };
+      writeSkillMeta(destPath, metaBase);
 
       success(`\nInstalled: ${skillName} from ${url}`);
       info(`Location: ${destPath}`);
@@ -1469,6 +1539,7 @@ async function installFromGitUrl(source, agent = 'claude', dryRun = false) {
               source: 'git',
               url: sanitizedUrl,
               ref: ref || null,
+              ...(repoPath ? { repoPath } : {}),
               skillPath: entry.name
             });
 
@@ -1608,6 +1679,7 @@ ${colors.bold}Commands:${colors.reset}
   ${colors.green}install <name> --agent cursor${colors.reset}    Install to specific agent only
   ${colors.green}install <owner/repo>${colors.reset}             Install from GitHub repository
   ${colors.green}install <git-url>${colors.reset}                Install from any git URL (ssh/https)
+  ${colors.green}install <url>#path=<dir>${colors.reset}        Install from custom path within repo
   ${colors.green}install ./path${colors.reset}                   Install from local path
   ${colors.green}install <name> --dry-run${colors.reset}         Preview installation without changes
   ${colors.green}uninstall <name>${colors.reset}                 Remove an installed skill
@@ -1651,6 +1723,7 @@ ${colors.bold}Examples:${colors.reset}
   npx ai-agent-skills install pdf --agents claude,cursor    # Install to specific agents
   npx ai-agent-skills install anthropics/skills             # Install from GitHub
   npx ai-agent-skills install git@example.com:user/repo.git # Install from any git URL (ssh/https)
+  npx ai-agent-skills install owner/repo#path=.github/skills # Custom path within repo
   npx ai-agent-skills install ./my-skill                    # Install from local path
   npx ai-agent-skills install pdf --dry-run                 # Preview install
   npx ai-agent-skills list --category development

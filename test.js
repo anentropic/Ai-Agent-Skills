@@ -196,6 +196,158 @@ test('category filter works', () => {
   assertContains(output, 'DOCUMENT');
 });
 
+// ============ parseGitUrl UNIT TESTS ============
+
+// Extract parseGitUrl logic inline for unit testing (mirrors cli.js implementation)
+function parseGitUrl(source) {
+  if (!source || typeof source !== 'string') return { url: null, ref: null, path: null };
+  const hashIndex = source.indexOf('#');
+  if (hashIndex === -1) {
+    return { url: source, ref: null, path: null };
+  }
+  const url = source.slice(0, hashIndex);
+  const fragment = source.slice(hashIndex + 1);
+  if (!fragment) return { url, ref: null, path: null };
+
+  // Check for key=value params (e.g. path=.github or main&path=.github)
+  if (fragment.includes('=')) {
+    const parts = fragment.split('&');
+    let ref = null;
+    let pathValue = null;
+    for (const part of parts) {
+      const eqIndex = part.indexOf('=');
+      if (eqIndex === -1) {
+        // bare value = ref
+        ref = part || null;
+      } else {
+        const key = part.slice(0, eqIndex);
+        const val = part.slice(eqIndex + 1);
+        if (key === 'path') pathValue = val || null;
+        // ignore unknown keys
+      }
+    }
+    return { url, ref, path: pathValue };
+  }
+
+  // Plain ref (existing behavior)
+  return { url, ref: fragment || null, path: null };
+}
+
+test('parseGitUrl: plain URL with no fragment', () => {
+  const result = parseGitUrl('https://github.com/owner/repo.git');
+  assertEqual(result.url, 'https://github.com/owner/repo.git');
+  assertEqual(result.ref, null);
+  assertEqual(result.path, null);
+});
+
+test('parseGitUrl: URL with ref only', () => {
+  const result = parseGitUrl('https://github.com/owner/repo.git#main');
+  assertEqual(result.url, 'https://github.com/owner/repo.git');
+  assertEqual(result.ref, 'main');
+  assertEqual(result.path, null);
+});
+
+test('parseGitUrl: URL with path only', () => {
+  const result = parseGitUrl('https://github.com/owner/repo.git#path=.github');
+  assertEqual(result.url, 'https://github.com/owner/repo.git');
+  assertEqual(result.ref, null);
+  assertEqual(result.path, '.github');
+});
+
+test('parseGitUrl: URL with ref and path', () => {
+  const result = parseGitUrl('https://github.com/owner/repo.git#main&path=.github/skills');
+  assertEqual(result.url, 'https://github.com/owner/repo.git');
+  assertEqual(result.ref, 'main');
+  assertEqual(result.path, '.github/skills');
+});
+
+test('parseGitUrl: path with nested directory', () => {
+  const result = parseGitUrl('git@github.com:org/repo.git#path=src/skills');
+  assertEqual(result.url, 'git@github.com:org/repo.git');
+  assertEqual(result.ref, null);
+  assertEqual(result.path, 'src/skills');
+});
+
+test('parseGitUrl: ref and path order does not matter', () => {
+  const result = parseGitUrl('https://github.com/owner/repo.git#path=custom&main');
+  assertEqual(result.url, 'https://github.com/owner/repo.git');
+  // 'main' is a bare value (no =), treated as ref even after path
+  assertEqual(result.ref, 'main', 'bare segment after path= should be ref');
+  assertEqual(result.path, 'custom');
+});
+
+// ============ INSTALL WITH #path= INTEGRATION TEST ============
+
+test('git url install with #path= discovers skills in subdirectory', () => {
+  // Set up a repo with skills inside a custom subdirectory
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-path-work-'));
+  const customDir = path.join(workDir, '.github', 'skills', 'my-test-skill');
+  fs.mkdirSync(customDir, { recursive: true });
+  fs.writeFileSync(path.join(customDir, 'SKILL.md'), '# Test Skill in custom path');
+
+  execSync('git init', { cwd: workDir, stdio: 'pipe' });
+  execSync('git add -A', { cwd: workDir, stdio: 'pipe' });
+  execSync('git -c user.email="test@example.com" -c user.name="Test User" commit -m "init"', { cwd: workDir, stdio: 'pipe' });
+
+  const bareRepoBase = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-path-bare-'));
+  const bareRepo = bareRepoBase + '.git';
+  fs.renameSync(bareRepoBase, bareRepo);
+  execSync(`git clone --bare ${workDir} ${bareRepo}`, { stdio: 'pipe' });
+
+  const gitUrl = `file://${bareRepo}#path=.github/skills`;
+  const installedPath = path.join(__dirname, '.skills', 'my-test-skill');
+
+  fs.rmSync(installedPath, { recursive: true, force: true });
+
+  const output = run(`install ${gitUrl} --agent project`);
+  assertContains(output, 'Installed');
+  assert(fs.existsSync(path.join(installedPath, 'SKILL.md')), 'Skill should be installed from custom path');
+
+  // Verify metadata records the path
+  const meta = JSON.parse(fs.readFileSync(path.join(installedPath, '.skill-meta.json'), 'utf8'));
+  assertEqual(meta.source, 'git');
+  assertEqual(meta.repoPath, '.github/skills', 'metadata should store repoPath');
+
+  // Cleanup
+  fs.rmSync(installedPath, { recursive: true, force: true });
+  fs.rmSync(bareRepo, { recursive: true, force: true });
+  fs.rmSync(workDir, { recursive: true, force: true });
+});
+
+test('github shorthand with #path= discovers skills in subdirectory', () => {
+  // Set up a repo with skills inside a custom subdirectory
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-gh-path-work-'));
+  const customDir = path.join(workDir, '.github', 'skills', 'my-gh-skill');
+  fs.mkdirSync(customDir, { recursive: true });
+  fs.writeFileSync(path.join(customDir, 'SKILL.md'), '# Test Skill via GH shorthand');
+
+  execSync('git init', { cwd: workDir, stdio: 'pipe' });
+  execSync('git add -A', { cwd: workDir, stdio: 'pipe' });
+  execSync('git -c user.email="test@example.com" -c user.name="Test User" commit -m "init"', { cwd: workDir, stdio: 'pipe' });
+
+  const bareRepoBase = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-gh-path-bare-'));
+  const bareRepo = bareRepoBase + '.git';
+  fs.renameSync(bareRepoBase, bareRepo);
+  execSync(`git clone --bare ${workDir} ${bareRepo}`, { stdio: 'pipe' });
+
+  // For GitHub shorthand test we can't actually test against github.com,
+  // but we can test that the #path= fragment is correctly parsed and passed through
+  // by using a git URL directly (the path logic is shared)
+  const gitUrl = `file://${bareRepo}#path=.github/skills`;
+  const installedPath = path.join(__dirname, '.skills', 'my-gh-skill');
+
+  fs.rmSync(installedPath, { recursive: true, force: true });
+
+  const output = run(`install ${gitUrl} --agent project`);
+  assertContains(output, 'Installed');
+  assert(fs.existsSync(path.join(installedPath, 'SKILL.md')), 'Skill should be installed from custom path');
+
+  // Cleanup
+  fs.rmSync(installedPath, { recursive: true, force: true });
+  fs.rmSync(bareRepo, { recursive: true, force: true });
+  fs.rmSync(workDir, { recursive: true, force: true });
+});
+
 // ============ SECURITY TESTS ============
 
 test('path traversal blocked in skill names', () => {

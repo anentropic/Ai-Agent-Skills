@@ -45,6 +45,10 @@ npx ai-agent-skills install anthropics/skills/pdf    # specific skill
 # Install from any git URL (SSH or HTTPS)
 npx ai-agent-skills install git@github.com:anthropics/skills.git
 
+# Install from a custom path within a repo (e.g. Copilot .github/skills)
+npx ai-agent-skills install owner/repo#path=.github/skills
+npx ai-agent-skills install git@host:org/repo.git#main&path=src/skills
+
 # Install from local path
 npx ai-agent-skills install ./my-custom-skill
 ```
@@ -139,6 +143,7 @@ npx ai-agent-skills install <name>                    # installs to ALL agents
 npx ai-agent-skills install <name> --agent cursor     # install to specific agent only
 npx ai-agent-skills install <owner/repo>              # from GitHub (all agents)
 npx ai-agent-skills install <git-url>                 # from any git URL (ssh/https)
+npx ai-agent-skills install <url>#path=<dir>          # from custom path within repo
 npx ai-agent-skills install ./path                    # from local path (all agents)
 npx ai-agent-skills install <name> --dry-run          # preview only
 
